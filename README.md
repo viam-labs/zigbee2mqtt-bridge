@@ -107,11 +107,34 @@ Controls one on/off zigbee2mqtt device, such as a smart plug. Position `0` is of
 | `device` | yes | — | The device's zigbee2mqtt friendly name. |
 | `topic_prefix` | no | `zigbee2mqtt` | zigbee2mqtt `base_topic`. |
 | `confirm_timeout_ms` | no | `5000` | How long `set_position` (and `get_position` before the first report) waits for the device to report its state. |
+| `state_path` | no | `~/.viam/zigbee2mqtt-switch-<name>-state.json` | Where schedules persist. |
+| `schedules` | no | `[]` | Initial schedules; applied only if no state file exists yet. |
 | `mqtt_username` / `mqtt_password` | no | — | For brokers that require auth. |
 
 On connect, the switch requests the device's current state (`<topic_prefix>/<device>/get`), and it tracks every state report afterward, so `get_position` reflects changes made outside Viam too.
 
 Tested with the ThirdReality Smart Plug Gen3 (`3RSP02064Z`).
+
+### Schedules
+
+Each row turns the device on or off once per day at `HH:MM` local:
+
+```json
+{ "time": "17:00", "action": "on", "days_of_week": [], "enabled": true }
+```
+
+`action` is `on` or `off`; `days_of_week` is `0..6` = Mon..Sun, empty = every day. Same firing rules as the light: 30-minute catch-up window after `HH:MM`, anything later is marked missed.
+
+### do_command
+
+| Command | Payload | Returns |
+|---|---|---|
+| `status` | — | `{kind: "switch", mqtt_connected, readings: {state}, schedules}` |
+| `set` | `{on: bool}` | `{ok: true, state}` once the device confirms. |
+| `add_schedule` | `{schedule: {...}}` | `{ok: true, schedule: <normalized>}` |
+| `modify_schedule` | `{schedule: {id, ...fields}}` | `{ok: true, schedule: <merged>}` |
+| `delete_schedule` | `{id}` | `{ok: true, id}` |
+| `set_schedule_enabled` | `{id, enabled}` | `{ok: true, id, enabled}` |
 
 ## light
 

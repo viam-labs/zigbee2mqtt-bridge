@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+from datetime import datetime
 from types import SimpleNamespace
 
 import paho.mqtt.client as mqtt
@@ -63,10 +64,12 @@ class FakeClient:
 
 
 @pytest.fixture
-def make_switch(monkeypatch):
+def make_switch(monkeypatch, tmp_path):
     clients: list[FakeClient] = []
 
     def build(*, respond: bool = True, connect: bool = True, **attrs):
+        attrs.setdefault("state_path", str(tmp_path / "switch.json"))
+
         def fake_start_client(attrs_, **callbacks):
             client = FakeClient(callbacks, respond=respond)
             clients.append(client)
@@ -198,3 +201,148 @@ def test_validate_rejects_bad_config(attrs, match):
 
 def test_validate_has_no_dependencies():
     assert OnOffSwitch.validate(make_config()) == ([], [])
+
+
+def test_validate_rejects_malformed_seed_schedule():
+    with pytest.raises(ValueError, match="`action`"):
+        OnOffSwitch.validate(make_config(schedules=[{"time": "17:00", "action": "dim"}]))
+
+
+# -- do_command: status / set ------------------------------------------
+
+
+async def test_status_reports_kind_state_and_schedules(make_switch):
+    sw, _ = make_switch()
+    await settle()
+    status = await sw.do_command({"command": "status"})
+    assert status == {
+        "kind": "switch",
+        "mqtt_connected": True,
+        "readings": {"state": "OFF"},
+        "schedules": [],
+    }
+
+
+async def test_set_command_switches_and_returns_state(make_switch):
+    sw, client = make_switch()
+    client.published.clear()
+    assert await sw.do_command({"command": "set", "on": True}) == {"ok": True, "state": "ON"}
+    assert client.published == [(f"{STATE_TOPIC}/set", {"state": "ON"})]
+
+
+async def test_set_command_rejects_non_bool(make_switch):
+    sw, _ = make_switch()
+    with pytest.raises(ValueError, match="`on` must be true or false"):
+        await sw.do_command({"command": "set", "on": 1})
+
+
+async def test_unknown_command(make_switch):
+    sw, _ = make_switch()
+    with pytest.raises(ValueError, match="Unknown command"):
+        await sw.do_command({"command": "nope"})
+
+
+# -- schedules ---------------------------------------------------------
+
+
+def _row(**overrides) -> dict:
+    return {"time": "17:00", "action": "on", "days_of_week": [], **overrides}
+
+
+# A fixed past Monday, so "now" in tests is always after any real last_processed_at.
+def _at(hh: int, mm: int) -> datetime:
+    return datetime(2026, 1, 5, hh, mm).astimezone()
+
+
+async def test_add_schedule_normalizes_and_persists(make_switch, tmp_path):
+    sw, _ = make_switch()
+    resp = await sw.do_command(
+        {"command": "add_schedule", "schedule": _row(days_of_week=[4.0, 0.0])}
+    )
+    s = resp["schedule"]
+    assert s["name"] == "On 17:00"
+    assert s["days_of_week"] == [0, 4]
+    assert s["enabled"] is True
+    saved = json.loads((tmp_path / "switch.json").read_text())
+    assert [r["id"] for r in saved["schedules"]] == [s["id"]]
+
+
+async def test_add_schedule_rejects_bad_action(make_switch):
+    sw, _ = make_switch()
+    with pytest.raises(ValueError, match="`action`"):
+        await sw.do_command({"command": "add_schedule", "schedule": _row(action="dim")})
+
+
+async def test_modify_enable_delete_schedule(make_switch):
+    sw, _ = make_switch()
+    sid = (await sw.do_command({"command": "add_schedule", "schedule": _row()}))["schedule"]["id"]
+
+    resp = await sw.do_command(
+        {"command": "modify_schedule", "schedule": {"id": sid, "time": "23:30", "action": "off"}}
+    )
+    assert resp["schedule"]["time"] == "23:30"
+    assert resp["schedule"]["action"] == "off"
+
+    await sw.do_command({"command": "set_schedule_enabled", "id": sid, "enabled": False})
+    assert (await sw.do_command({"command": "status"}))["schedules"][0]["enabled"] is False
+
+    await sw.do_command({"command": "delete_schedule", "id": sid})
+    assert (await sw.do_command({"command": "status"}))["schedules"] == []
+
+
+async def test_seed_schedules_from_config(make_switch):
+    sw, _ = make_switch(schedules=[_row(action="off", time="23:00")])
+    schedules = (await sw.do_command({"command": "status"}))["schedules"]
+    assert [(s["time"], s["action"]) for s in schedules] == [("23:00", "off")]
+
+
+@pytest.mark.parametrize(("action", "state"), [("on", "ON"), ("off", "OFF")])
+async def test_due_schedule_fires_once(make_switch, action, state):
+    sw, client = make_switch()
+    row = (await sw.do_command({"command": "add_schedule", "schedule": _row(action=action)}))[
+        "schedule"
+    ]
+    client.published.clear()
+
+    assert await sw._process_schedule(row, _at(17, 5)) is True
+    assert client.published == [(f"{STATE_TOPIC}/set", {"state": state})]
+    assert row["last_fired_at"]
+
+    client.published.clear()
+    assert await sw._process_schedule(row, _at(17, 6)) is False
+    assert client.published == []
+
+
+async def test_schedule_waits_for_time_and_day(make_switch):
+    sw, client = make_switch()
+    other_day = (_at(17, 5).weekday() + 1) % 7
+    early = (await sw.do_command({"command": "add_schedule", "schedule": _row()}))["schedule"]
+    wrong_day = (
+        await sw.do_command({"command": "add_schedule", "schedule": _row(days_of_week=[other_day])})
+    )["schedule"]
+    client.published.clear()
+
+    assert await sw._process_schedule(early, _at(16, 59)) is False
+    assert await sw._process_schedule(wrong_day, _at(17, 5)) is False
+    assert client.published == []
+
+
+async def test_schedule_past_catch_up_window_is_skipped(make_switch):
+    sw, client = make_switch()
+    row = (await sw.do_command({"command": "add_schedule", "schedule": _row()}))["schedule"]
+    client.published.clear()
+
+    assert await sw._process_schedule(row, _at(18, 0)) is True
+    assert client.published == []
+    assert row["last_fired_at"] is None
+    assert row["last_processed_at"]
+
+
+async def test_disabled_schedule_never_fires(make_switch):
+    sw, client = make_switch()
+    row = (await sw.do_command({"command": "add_schedule", "schedule": _row(enabled=False)}))[
+        "schedule"
+    ]
+    client.published.clear()
+    assert await sw._process_schedule(row, _at(17, 5)) is False
+    assert client.published == []

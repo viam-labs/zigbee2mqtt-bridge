@@ -3,6 +3,9 @@
 Position 0 publishes {"state": "OFF"} and position 1 {"state": "ON"} to
 `<prefix>/<device>/set`, then waits for the device to report that state on
 `<prefix>/<device>` so callers know the command actually took effect.
+
+Optional daily schedules turn the device on or off at HH:MM; manage them via
+do_command, same verbs as the light model.
 """
 
 import asyncio
@@ -21,15 +24,39 @@ from viam.resource.types import Model, ModelFamily
 from viam.utils import struct_to_dict
 
 from .mqtt_client import start_client, stop_client, topic_prefix, validate_connection_attrs
+from .schedules import Scheduled, new_id, normalize_days, parse_hhmm
 
 LOGGER = getLogger(__name__)
 
 DEFAULT_CONFIRM_TIMEOUT_MS = 5000
+DEFAULT_STATE_PATH = "~/.viam/zigbee2mqtt-switch-{name}-state.json"
 STATES = ("OFF", "ON")
+ACTIONS = ("off", "on")
 
 
-class OnOffSwitch(Switch):
+def _normalize_schedule(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("schedule must be an object")
+    h, mi = parse_hhmm(raw.get("time"))
+    action = raw.get("action")
+    if action not in ACTIONS:
+        raise ValueError("`action` must be 'on' or 'off'")
+    return {
+        "id": raw.get("id") or new_id(),
+        "name": str(raw.get("name") or f"{action.capitalize()} {h:02d}:{mi:02d}"),
+        "time": f"{h:02d}:{mi:02d}",
+        "days_of_week": normalize_days(raw.get("days_of_week")),
+        "action": action,
+        "enabled": bool(raw.get("enabled", True)),
+        "last_processed_at": raw.get("last_processed_at"),
+        "last_fired_at": raw.get("last_fired_at"),
+    }
+
+
+class OnOffSwitch(Switch, Scheduled):
     MODEL: ClassVar[Model] = Model(ModelFamily("viam", "zigbee2mqtt"), "switch")
+
+    _normalize_schedule = staticmethod(_normalize_schedule)
 
     def __init__(self, name: str) -> None:
         super().__init__(name)
@@ -61,6 +88,11 @@ class OnOffSwitch(Switch):
         timeout = attrs.get("confirm_timeout_ms", DEFAULT_CONFIRM_TIMEOUT_MS)
         if not isinstance(timeout, int | float) or timeout <= 0:
             raise ValueError("`confirm_timeout_ms` must be > 0 if set")
+        state_path = attrs.get("state_path")
+        if state_path is not None and not isinstance(state_path, str):
+            raise ValueError("`state_path` must be a string if set")
+        for entry in attrs.get("schedules") or []:
+            _normalize_schedule(entry)
         return [], []
 
     def reconfigure(
@@ -73,11 +105,15 @@ class OnOffSwitch(Switch):
         self._confirm_timeout_s = (
             float(attrs.get("confirm_timeout_ms", DEFAULT_CONFIRM_TIMEOUT_MS)) / 1000
         )
+        self._schedule_state_path = str(
+            attrs.get("state_path") or DEFAULT_STATE_PATH.format(name=config.name)
+        )
         self._main_loop = asyncio.get_running_loop()
 
         stop_client(self._client)
         self._connected = False
         self._state = None
+        self._start_schedules(attrs)
         self._client = start_client(
             attrs,
             on_connect=self._on_connect,
@@ -186,7 +222,42 @@ class OnOffSwitch(Switch):
     ) -> tuple[int, Sequence[str]]:
         return 2, ["off", "on"]
 
+    # -- do_command ------------------------------------------------------
+
+    async def _fire_schedule(self, schedule: dict) -> None:
+        await self.set_position(ACTIONS.index(schedule["action"]))
+
+    async def _status(self) -> dict:
+        return {
+            "kind": "switch",
+            "mqtt_connected": self._connected,
+            "readings": {"state": self._state},
+            "schedules": self._schedule_list(),
+        }
+
+    async def do_command(
+        self,
+        command: Mapping[str, Any],
+        *,
+        timeout: float | None = None,
+        **kwargs,
+    ) -> Mapping[str, Any]:
+        cmd = command.get("command")
+        if cmd == "status":
+            return await self._status()
+        if cmd == "set":
+            on = command.get("on")
+            if not isinstance(on, bool):
+                raise ValueError("`on` must be true or false")
+            await self.set_position(int(on))
+            return {"ok": True, "state": self._state}
+        result = await self._schedule_command(cmd, command)
+        if result is not None:
+            return result
+        raise ValueError(f"Unknown command: {cmd!r}")
+
     async def close(self) -> None:
+        self._stop_schedules()
         stop_client(self._client)
         self._client = None
         for _, fut in self._waiters:

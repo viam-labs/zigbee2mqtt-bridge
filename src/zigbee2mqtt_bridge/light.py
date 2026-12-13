@@ -7,11 +7,8 @@ via Zigbee's `transition` parameter — not polled from the module.
 import asyncio
 import json
 import logging
-import re
-import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, ClassVar, Self
 
 import paho.mqtt.client as mqtt
@@ -24,16 +21,12 @@ from viam.resource.types import Model, ModelFamily
 from viam.utils import struct_to_dict
 
 from .mqtt_client import start_client, stop_client, topic_prefix, validate_connection_attrs
+from .schedules import Scheduled, new_id, normalize_days, parse_hhmm
 
 LOGGER = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
-
 DEFAULT_STATE_PATH = "~/.viam/zigbee2mqtt-light-{name}-state.json"
 DEFAULT_CONFIRM_TIMEOUT_MS = 5000
-
-BG_LOOP_INTERVAL_SEC = 60
-CATCH_UP_WINDOW_MIN = 30
 
 MIN_K = 2200
 MAX_K = 6500
@@ -54,50 +47,6 @@ HEALTH_MESSAGES: dict[str, str] = {
     "mqtt_down": "broker offline",
     "module_error": "error",
 }
-
-_TIME_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
-
-
-def _new_id() -> str:
-    return uuid.uuid4().hex[:8]
-
-
-def _parse_hhmm(value: Any) -> tuple[int, int]:
-    if not isinstance(value, str):
-        raise ValueError("`time` must be HH:MM")
-    m = _TIME_RE.match(value)
-    if not m:
-        raise ValueError("`time` must be HH:MM")
-    h, mi = int(m.group(1)), int(m.group(2))
-    if not (0 <= h < 24 and 0 <= mi < 60):
-        raise ValueError("`time` out of range")
-    return h, mi
-
-
-def _normalize_days(days: Any) -> list[int]:
-    """0..6 = Mon..Sun. Empty list = every day.
-
-    Protobuf serializes numeric fields as doubles, so [0,1,2] arrives as
-    [0.0, 1.0, 2.0]. Coerce int-valued floats.
-    """
-    if days is None:
-        return []
-    if not isinstance(days, list):
-        raise ValueError("`days_of_week` must be a list of integers 0..6")
-    out: set[int] = set()
-    for d in days:
-        if isinstance(d, bool):
-            raise ValueError("`days_of_week` values must be integers 0..6")
-        if isinstance(d, int):
-            di = d
-        elif isinstance(d, float) and d.is_integer():
-            di = int(d)
-        else:
-            raise ValueError("`days_of_week` values must be integers 0..6")
-        if not 0 <= di <= 6:
-            raise ValueError("`days_of_week` values must be integers 0..6")
-        out.add(di)
-    return sorted(out)
 
 
 def _check_pct(name: str, value: Any) -> float:
@@ -127,12 +76,12 @@ def _check_duration(value: Any) -> int:
 def _normalize_schedule(raw: dict) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("schedule must be an object")
-    h, mi = _parse_hhmm(raw.get("time"))
+    h, mi = parse_hhmm(raw.get("time"))
     return {
-        "id": raw.get("id") or _new_id(),
+        "id": raw.get("id") or new_id(),
         "name": str(raw.get("name") or f"Ramp {h:02d}:{mi:02d}"),
         "time": f"{h:02d}:{mi:02d}",
-        "days_of_week": _normalize_days(raw.get("days_of_week")),
+        "days_of_week": normalize_days(raw.get("days_of_week")),
         "duration_s": _check_duration(raw.get("duration_s")),
         "start_brightness_pct": _check_pct("start_brightness_pct", raw.get("start_brightness_pct")),
         "start_color_temp_k": _check_kelvin("start_color_temp_k", raw.get("start_color_temp_k")),
@@ -144,10 +93,6 @@ def _normalize_schedule(raw: dict) -> dict:
         "last_processed_at": raw.get("last_processed_at"),
         "last_fired_at": raw.get("last_fired_at"),
     }
-
-
-def _empty_state() -> dict:
-    return {"schema_version": SCHEMA_VERSION, "schedules": []}
 
 
 def _k_to_mireds(k: int) -> int:
@@ -173,8 +118,10 @@ def _zb_brightness_to_pct(zb: int | float) -> float:
     return round((zb / ZB_BRIGHTNESS_MAX) ** (1.0 / GAMMA) * 100.0, 1)
 
 
-class Light(Generic):
+class Light(Generic, Scheduled):
     MODEL: ClassVar[Model] = Model(ModelFamily("viam", "zigbee2mqtt"), "light")
+
+    _normalize_schedule = staticmethod(_normalize_schedule)
 
     def __init__(self, name: str) -> None:
         super().__init__(name)
@@ -184,7 +131,6 @@ class Light(Generic):
         self._avail_topic: str = ""
         self._confirm_timeout_s: float = DEFAULT_CONFIRM_TIMEOUT_MS / 1000
         self._power_on_behavior: str = DEFAULT_POWER_ON_BEHAVIOR
-        self._state_path: str = ""
 
         self._connected: bool = False
         self._last_state: dict[str, Any] = {}
@@ -193,9 +139,6 @@ class Light(Generic):
         self._last_cmd_result: str | None = None
 
         self._waiters: list[asyncio.Future[None]] = []
-        self._state_lock: asyncio.Lock | None = None
-        self._state: dict | None = None
-        self._bg_task: asyncio.Task | None = None
 
     @classmethod
     def new(
@@ -239,7 +182,7 @@ class Light(Generic):
             float(attrs.get("confirm_timeout_ms", DEFAULT_CONFIRM_TIMEOUT_MS)) / 1000
         )
         self._power_on_behavior = str(attrs.get("power_on_behavior") or DEFAULT_POWER_ON_BEHAVIOR)
-        self._state_path = str(
+        self._schedule_state_path = str(
             attrs.get("state_path") or DEFAULT_STATE_PATH.format(name=config.name)
         )
         self._main_loop = asyncio.get_running_loop()
@@ -251,15 +194,7 @@ class Light(Generic):
         self._availability = None
         self._last_cmd_result = None
 
-        self._state_lock = asyncio.Lock()
-        self._state = self._load_and_seed_state(attrs)
-
-        if self._bg_task and not self._bg_task.done():
-            self._bg_task.cancel()
-        try:
-            self._bg_task = asyncio.create_task(self._bg_loop())
-        except RuntimeError:
-            self._bg_task = None
+        self._start_schedules(attrs)
 
         self._client = start_client(
             attrs,
@@ -267,59 +202,6 @@ class Light(Generic):
             on_disconnect=self._on_disconnect,
             on_message=self._on_message,
         )
-
-    def _load_and_seed_state(self, attrs: dict) -> dict:
-        loaded = self._load_state()
-        state = _empty_state()
-        if isinstance(loaded.get("schedules"), list):
-            state["schedules"] = loaded["schedules"]
-        if not state["schedules"]:
-            seed_raw = attrs.get("schedules") or []
-            for entry in seed_raw:
-                try:
-                    state["schedules"].append(_normalize_schedule(entry))
-                except ValueError as e:
-                    LOGGER.warning("dropping malformed seed schedule: %s", e)
-        return state
-
-    def _load_state(self) -> dict:
-        path = Path(self._state_path).expanduser()
-        if not path.exists():
-            return _empty_state()
-        try:
-            loaded = json.loads(path.read_text())
-        except Exception as e:
-            LOGGER.warning("failed to load state from %s: %s", path, e)
-            return _empty_state()
-        if not isinstance(loaded, dict):
-            return _empty_state()
-        merged = _empty_state()
-        if isinstance(loaded.get("schedules"), list):
-            valid = []
-            for entry in loaded["schedules"]:
-                try:
-                    valid.append(_normalize_schedule(entry))
-                except ValueError as e:
-                    LOGGER.warning("dropping malformed persisted schedule: %s", e)
-            merged["schedules"] = valid
-        if loaded.get("schema_version") == SCHEMA_VERSION:
-            merged["schema_version"] = SCHEMA_VERSION
-        return merged
-
-    def _save_state(self) -> None:
-        """Atomic write. Caller must hold _state_lock."""
-        assert self._state is not None
-        path = Path(self._state_path).expanduser()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self._state, indent=2))
-        tmp.replace(path)
-
-    def _find_schedule(self, sid: str) -> dict | None:
-        for s in (self._state or {}).get("schedules", []):
-            if s.get("id") == sid:
-                return s
-        return None
 
     def _on_connect(self, client, userdata, flags, reason_code, properties) -> None:
         if reason_code.is_failure:
@@ -477,8 +359,11 @@ class Light(Generic):
             "last_state_at": self._last_state_at,
             "last_cmd_result": self._last_cmd_result,
             "readings": self._readings(),
-            "schedules": list((self._state or {}).get("schedules", [])),
+            "schedules": self._schedule_list(),
         }
+
+    async def _fire_schedule(self, schedule: dict) -> None:
+        await self._run_ramp(schedule)
 
     async def _run_ramp(self, schedule: dict) -> None:
         """Snap to the start state, then ramp to the target.
@@ -501,137 +386,6 @@ class Light(Generic):
             transition_s=float(schedule["duration_s"]),
         )
 
-    async def _bg_loop(self) -> None:
-        while True:
-            try:
-                await self._tick()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                LOGGER.warning("bg loop tick failed: %s", e)
-            await asyncio.sleep(BG_LOOP_INTERVAL_SEC)
-
-    async def _tick(self) -> None:
-        assert self._state is not None
-        assert self._state_lock is not None
-        now_local = datetime.now().astimezone()
-        state_changed = False
-        async with self._state_lock:
-            for schedule in list(self._state.get("schedules", [])):
-                try:
-                    if await self._process_schedule(schedule, now_local):
-                        state_changed = True
-                except Exception as e:
-                    LOGGER.warning("failed to process schedule %s: %s", schedule.get("id"), e)
-            if state_changed:
-                self._save_state()
-
-    async def _process_schedule(self, schedule: dict, now_local: datetime) -> bool:
-        if not schedule.get("enabled", True):
-            return False
-        try:
-            h, mi = _parse_hhmm(schedule.get("time"))
-        except ValueError:
-            return False
-        today_fire = now_local.replace(hour=h, minute=mi, second=0, microsecond=0)
-        if now_local < today_fire:
-            return False
-        dows = schedule.get("days_of_week") or []
-        if dows and now_local.weekday() not in dows:
-            return False
-
-        last_proc_iso = schedule.get("last_processed_at")
-        if last_proc_iso:
-            try:
-                last_proc = datetime.fromisoformat(last_proc_iso).astimezone(now_local.tzinfo)
-                if last_proc >= today_fire:
-                    return False
-            except ValueError:
-                pass
-
-        age_min = (now_local - today_fire).total_seconds() / 60
-        if age_min > CATCH_UP_WINDOW_MIN:
-            LOGGER.warning(
-                "missed ramp for schedule %s at %s (%.0f min past catch-up window)",
-                schedule.get("id"),
-                today_fire.isoformat(),
-                age_min - CATCH_UP_WINDOW_MIN,
-            )
-            schedule["last_processed_at"] = today_fire.astimezone(UTC).isoformat()
-            return True
-
-        fired_at_iso = datetime.now(UTC).isoformat()
-        try:
-            await self._run_ramp(schedule)
-            schedule["last_fired_at"] = fired_at_iso
-        except Exception as e:
-            LOGGER.warning("ramp failed for schedule %s: %s", schedule.get("id"), e)
-        schedule["last_processed_at"] = fired_at_iso
-        return True
-
-    async def _add_schedule(self, payload: Any) -> dict:
-        assert self._state is not None
-        assert self._state_lock is not None
-        schedule = _normalize_schedule({**(payload or {}), "id": _new_id()})
-        async with self._state_lock:
-            self._state["schedules"].append(schedule)
-            self._save_state()
-        return {"ok": True, "schedule": schedule}
-
-    async def _modify_schedule(self, payload: Any) -> dict:
-        assert self._state is not None
-        assert self._state_lock is not None
-        if not isinstance(payload, dict) or not payload.get("id"):
-            raise ValueError("`id` is required")
-        async with self._state_lock:
-            existing = self._find_schedule(str(payload["id"]))
-            if existing is None:
-                raise ValueError(f"no schedule with id={payload['id']!r}")
-            merged = {**existing}
-            for k, v in payload.items():
-                if v is not None or k == "days_of_week":
-                    merged[k] = v
-            normalized = _normalize_schedule(merged)
-            normalized["id"] = existing["id"]
-            for k in ("last_processed_at", "last_fired_at"):
-                if k not in payload:
-                    normalized[k] = existing.get(k)
-            for i, s in enumerate(self._state["schedules"]):
-                if s["id"] == existing["id"]:
-                    self._state["schedules"][i] = normalized
-                    break
-            self._save_state()
-        return {"ok": True, "schedule": normalized}
-
-    async def _delete_schedule(self, payload: Any) -> dict:
-        assert self._state is not None
-        assert self._state_lock is not None
-        sid = payload if isinstance(payload, str) else (payload or {}).get("id")
-        if not isinstance(sid, str) or not sid:
-            raise ValueError("`id` is required")
-        async with self._state_lock:
-            before = len(self._state["schedules"])
-            self._state["schedules"] = [s for s in self._state["schedules"] if s.get("id") != sid]
-            if len(self._state["schedules"]) == before:
-                raise ValueError(f"no schedule with id={sid!r}")
-            self._save_state()
-        return {"ok": True, "id": sid}
-
-    async def _set_schedule_enabled(self, payload: Any) -> dict:
-        assert self._state is not None
-        assert self._state_lock is not None
-        if not isinstance(payload, dict) or not payload.get("id"):
-            raise ValueError("`id` is required")
-        sid = str(payload["id"])
-        enabled = bool(payload.get("enabled"))
-        async with self._state_lock:
-            live = self._find_schedule(sid)
-            if live is None:
-                raise ValueError(f"no schedule with id={sid!r}")
-            live["enabled"] = enabled
-            self._save_state()
-        return {"ok": True, "id": sid, "enabled": enabled}
-
     async def do_command(
         self,
         command: Mapping[str, Any],
@@ -651,19 +405,13 @@ class Light(Generic):
                 color_temp_k=command.get("color_temp_k"),
                 transition_s=command.get("transition_s"),
             )
-        if cmd == "add_schedule":
-            return await self._add_schedule(command.get("schedule") or command)
-        if cmd == "modify_schedule":
-            return await self._modify_schedule(command.get("schedule") or command)
-        if cmd == "delete_schedule":
-            return await self._delete_schedule(command)
-        if cmd == "set_schedule_enabled":
-            return await self._set_schedule_enabled(command)
+        result = await self._schedule_command(cmd, command)
+        if result is not None:
+            return result
         raise ValueError(f"Unknown command: {cmd!r}")
 
     async def close(self) -> None:
-        if self._bg_task and not self._bg_task.done():
-            self._bg_task.cancel()
+        self._stop_schedules()
         stop_client(self._client)
         self._client = None
         for fut in self._waiters:
